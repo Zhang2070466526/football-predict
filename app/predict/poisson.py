@@ -29,6 +29,7 @@ class PoissonPredictor(Predictor):
         matches: pd.DataFrame,
         handicap: float | None = None,
         odds: tuple | list | None = None,
+        over_under: float | None = None,
     ) -> dict:
         """预测主客两队比赛结果。
 
@@ -37,6 +38,7 @@ class PoissonPredictor(Predictor):
         - matches: 已完赛的历史比赛 DataFrame，列需含 home_team/away_team/home_goals/away_goals
         - handicap: 让球数（主队让 handicap 球），如 0.5=半球、1=一球；None 表示不算让球
         - odds: 欧赔 [主胜, 平, 客胜]，传入则与泊松概率融合
+        - over_under: 大小球盘口（如 2.5），传入则计算该盘口的大球概率
 
         返回：胜平负概率、期望进球、最可能比分、大小球概率、预测结论；
               传入 handicap 时额外含让球胜平负概率
@@ -83,9 +85,10 @@ class PoissonPredictor(Predictor):
         # 最可能比分
         best_i, best_j = np.unravel_index(matrix.argmax(), matrix.shape)
 
-        # 大小球（总进球 >= 3 即大于 2.5 球）
+        # 大小球：默认 2.5，可指定实际盘口
         total = np.add.outer(np.arange(n), np.arange(n))
-        over25 = matrix[total >= 3].sum()
+        line = over_under if over_under is not None else 2.5
+        over_prob = matrix[total > line].sum()
 
         prediction = self._result_label(home_win, draw, away_win)
 
@@ -98,7 +101,8 @@ class PoissonPredictor(Predictor):
             "expected_home_goals": round(lam_home, 2),
             "expected_away_goals": round(lam_away, 2),
             "most_likely_score": f"{best_i}-{best_j}",
-            "over_2_5_prob": round(over25, 3),
+            "over_under": line,
+            "over_prob": round(over_prob, 3),
             "prediction": prediction,
         }
         # 让球盘：主队让 handicap 球后的胜平负
@@ -161,8 +165,11 @@ class PoissonPredictor(Predictor):
         return matrix / matrix.sum()
 
     @staticmethod
-    def _blend_odds(ph: float, pd: float, pa: float, odds: tuple | list, weight: float = 0.5) -> tuple[float, float, float]:
+    def _blend_odds(ph: float, pd: float, pa: float, odds: tuple | list, weight: float = 0.2) -> tuple[float, float, float]:
         """把欧赔隐含概率与泊松概率加权融合。
+
+        回测验证：赔率是主导信号，泊松权重越低越准（0.5→46.7%、0.2→51.1%），
+        故默认 weight=0.2（赔率占 80%）。泊松仍用于比分/大小球/让球等维度。
 
         参数：
         - ph / pd / pa: 泊松模型的胜平负概率

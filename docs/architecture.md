@@ -29,7 +29,9 @@ Streamlit 前端 ──HTTP──> FastAPI 后端 ──> 预测 / 统计 / agen
 | `crawler/zucai_500.py` | `Zucai500Crawler` | 足彩期号爬虫（比赛/比分/赔率） |
 | `crawler/team_resolver.py` | `TeamNameResolver` | 球队名解析（ID → 完整名，带缓存） |
 | `crawler/team_lineup.py` | `TeamLineupCrawler` | 阵容爬虫（球员名单 + 赛季数据） |
+| `crawler/odds_detail.py` | `OddsDetailCrawler` | 亚盘（让球）/大小球盘口爬虫 |
 | `storage/match_repository.py` | `MatchRepository` | SQLite 仓库：比赛/赔率/球员 |
+| `storage/memory_repository.py` | `MemoryRepository` | Agent 记忆：对话历史 + 用户偏好 |
 | `predict/base.py` | `Predictor` | 预测接口（多模型可插拔） |
 | `predict/poisson.py` | `PoissonPredictor` | 泊松 Dixon-Coles 模型 + 赔率融合 + 让球 |
 | `analysis/analyzer.py` | `Analyzer` | 球队统计 / 积分榜 |
@@ -50,13 +52,19 @@ Streamlit 前端 ──HTTP──> FastAPI 后端 ──> 预测 / 统计 / agen
 1. 从历史比赛计算每队攻防强度（场均进球/失球相对联赛均值）；
 2. 估计两队期望进球，按泊松分布展开比分概率矩阵（含 Dixon-Coles 低比分修正）；
 3. 汇总胜平负概率、期望进球、最可能比分、大小球概率；
-4. 支持**赔率融合**（欧赔隐含概率与泊松概率加权）与**让球胜平负**（给定让球数）。
+4. 支持**赔率融合**（欧赔隐含概率与泊松概率加权，权重 0.2 经回测调优）、**让球胜平负**与**大小球**（agent 自动套未来赛事的实际盘口）。
 
 ## 对话式 agent（`app/agent/`）
 
-`PredictAgent` 用 DeepSeek 函数调用，把「查数据 + 跑模型」串起来，支持多轮追问。
+`PredictAgent` 用 DeepSeek 函数调用，把「查数据 + 跑模型」串起来，支持多轮追问 + 长期记忆。
 
-工具：`list_upcoming_matches`（未来赛事+赔率）、`get_team_stats`（球队统计）、`get_head_to_head`（历史交锋）、`get_team_players`（阵容）、`predict_match`（泊松预测，可带让球/赔率）。
+工具：`list_upcoming_matches`（未来赛事+赔率）、`get_team_stats`（球队统计）、`get_head_to_head`（历史交锋）、`get_team_players`（阵容）、`predict_match`（泊松预测，可带让球/赔率）、`save_memory`（保存偏好）。
+
+## 记忆系统（`app/storage/memory_repository.py`）
+
+`MemoryRepository` 持久化 agent 记忆：
+- `conversations` 表存对话历史，跨会话恢复（`/api/history`）；
+- `memory` 表存用户偏好，`save_memory` 工具写入、加载进系统提示词。
 
 ## 统计分析（`app/analysis/`）
 

@@ -1,6 +1,8 @@
 """Streamlit 前端 —— 数据总览 / 智能预测 / 球员阵容 / 统计分析。"""
 from __future__ import annotations
 
+import json
+
 import httpx
 import pandas as pd
 import streamlit as st
@@ -61,6 +63,14 @@ def _fetch_players(team: str) -> list[dict]:
     """从后端拉取某队球员名单，失败返回空列表。"""
     try:
         return httpx.get(f"{API}/api/players", params={"team": team}, timeout=30).json()["players"]
+    except Exception:
+        return []
+
+
+def _fetch_history() -> list[dict]:
+    """从后端拉取历史对话（跨会话记忆），失败返回空列表。"""
+    try:
+        return httpx.get(f"{API}/api/history", timeout=15).json()["messages"]
     except Exception:
         return []
 
@@ -156,12 +166,57 @@ def _players_df(players: list[dict]) -> pd.DataFrame:
     return df[cols]
 
 
+def _ask_stream(question: str, history: list[dict]):
+    """流式向 agent 提问，逐个 yield 增量 chunk（content/tool）。
+
+    流式连接被网络掐断时，自动回退到非流式接口拿完整答案。
+    """
+    yielded_content = False
+    try:
+        with httpx.stream(
+            "POST", f"{API}/api/agent/stream", json={"question": question, "history": history}, timeout=180
+        ) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    return
+                try:
+                    chunk = json.loads(data)
+                except Exception:
+                    continue
+                if chunk.get("type") == "content":
+                    yielded_content = True
+                yield chunk
+    except Exception:
+        pass
+
+    # 流式失败且没产生过内容，回退非流式
+    if not yielded_content:
+        try:
+            r = httpx.post(f"{API}/api/agent", json={"question": question, "history": history}, timeout=180).json()
+            yield {"type": "content", "text": r.get("answer", "（无回答）")}
+        except Exception as exc:
+            yield {"type": "error", "text": str(exc)}
+
+
 tab_overview, tab_agent, tab_players, tab_stats = st.tabs(
     ["数据总览", "智能预测", "球员阵容", "统计分析"]
 )
 
 # ── 数据总览：打开即自动加载全部数据 ──
 with tab_overview:
+    # 右上角采集按钮：后台触发数据采集
+    crawl_col = st.columns([8, 1])[1]
+    if crawl_col.button("采集数据", key="crawl_btn", width="stretch", help="采集最近期号 + 未来赛事盘口"):
+        try:
+            r = httpx.post(f"{API}/api/crawl", timeout=20).json()
+            st.toast(r.get("message", "采集已启动"))
+        except Exception as exc:
+            st.error(f"触发失败：{exc}")
+
     matches = _fetch_matches()
     table = _fetch_table()
     upcoming = [m for m in matches if m.get("status") == "未开赛"]
@@ -212,18 +267,22 @@ with tab_overview:
 
 
 with tab_agent:
+    # 首次进入从后端恢复历史对话（跨会话记忆）
     if "messages" not in st.session_state:
-        st.session_state.messages = []
+        st.session_state.messages = _fetch_history()
 
     # 标题 + 清空按钮
     c_title, c_clear = st.columns([6, 1])
     c_title.subheader(":material/sports_soccer: 智能预测")
     if c_clear.button("清空", key="clear_chat", disabled=not st.session_state.messages):
         st.session_state.messages = []
+        try:
+            httpx.delete(f"{API}/api/history", timeout=15)
+        except Exception:
+            pass
         st.rerun()
 
     # 欢迎卡片：无历史时展示可点击的示例问题
-    pending = None
     if not st.session_state.messages:
         with st.container(border=True):
             st.markdown("**试试这样问**（点击直接提问，回答后还能继续追问）")
@@ -236,37 +295,45 @@ with tab_agent:
             ]
             for i, ex in enumerate(examples):
                 if cols[i % 2].button(ex, key=f"ex_{i}"):
-                    pending = ex
+                    st.session_state["pending_q"] = ex
+                    st.rerun()
 
     # 历史对话
     for m in st.session_state.messages:
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
 
-    # 输入框（紧跟对话之后，非固定底部；用 form 支持回车发送 + 自动清空）
+    # 处理待回答的问题（渲染在历史之后、输入框之前，保证回答在正确位置）
+    pending = st.session_state.pop("pending_q", None)
+    if pending:
+        history = list(st.session_state.messages)
+        st.session_state.messages.append({"role": "user", "content": pending})
+        with st.chat_message("user"):
+            st.markdown(pending)
+        with st.chat_message("assistant"):
+            placeholder = st.empty()
+            full = ""
+            try:
+                for chunk in _ask_stream(pending, history):
+                    if chunk.get("type") == "content":
+                        full += chunk["text"]
+                        placeholder.markdown(full)
+                    elif chunk.get("type") == "tool":
+                        placeholder.markdown(f"{full}\n\n⏳ _正在查询数据…_")
+            except Exception as exc:
+                placeholder.error(f"调用失败：{exc}")
+        st.session_state.messages.append({"role": "assistant", "content": full})
+
+    # 输入框（始终在对话最后）
     with st.form("chat_form", clear_on_submit=True, border=False):
         c_input, c_btn = st.columns([5, 1])
         user_input = c_input.text_input(
             "输入问题", key="chat_q", label_visibility="collapsed", placeholder="问我预测问题…"
         )
         submitted = c_btn.form_submit_button("发送", width="stretch")
-
-    q = pending or (user_input if submitted else None)
-    if q:
-        # 历史 = 当前问题之前的所有消息
-        history = list(st.session_state.messages)
-        st.session_state.messages.append({"role": "user", "content": q})
-        with st.chat_message("user"):
-            st.markdown(q)
-        with st.chat_message("assistant"):
-            with st.spinner("分析中..."):
-                try:
-                    r = httpx.post(f"{API}/api/agent", json={"question": q, "history": history}, timeout=180).json()
-                    answer = r.get("answer", "（无回答）")
-                    st.markdown(answer)
-                    st.session_state.messages.append({"role": "assistant", "content": answer})
-                except Exception as exc:
-                    st.error(f"调用失败：{exc}")
+    if submitted and user_input:
+        st.session_state["pending_q"] = user_input
+        st.rerun()
 
 
 with tab_players:

@@ -35,7 +35,16 @@
 | `market_value` | TEXT | 身价，如「50万」 |
 | `appearances` / `goals` / `assists` | TEXT | 出场次数 / 进球 / 助攻 |
 
-## 4. 数据接入流程
+## 4. 记忆表（conversations / memory）
+
+由 `MemoryRepository` 维护，供对话 agent 跨会话记忆。
+
+| 表 | 列 | 说明 |
+|---|---|---|
+| `conversations` | session_id / role / content / created_at | 对话历史 |
+| `memory` | key / value / category / updated_at | 用户偏好 / 事实 |
+
+## 5. 数据接入流程
 
 1. 采集比赛/赔率：`PYTHONPATH=. ./.venv/Scripts/python.exe scripts/crawl_500.py {期号}`
 2. 采集球员：`PYTHONPATH=. ./.venv/Scripts/python.exe scripts/crawl_players.py`

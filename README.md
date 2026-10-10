@@ -39,9 +39,11 @@ football-predict/
 │   │   ├── base.py             #   BaseCrawler 采集接口
 │   │   ├── zucai_500.py        #   Zucai500Crawler 足彩期号爬虫
 │   │   ├── team_resolver.py    #   TeamNameResolver 球队名解析（ID→全名）
-│   │   └── team_lineup.py      #   TeamLineupCrawler 阵容爬虫
+│   │   ├── team_lineup.py      #   TeamLineupCrawler 阵容爬虫
+│   │   └── odds_detail.py      #   OddsDetailCrawler 亚盘/大小球爬虫
 │   ├── storage/
-│   │   └── match_repository.py #   SQLite 仓库（比赛/赔率/球员）
+│   │   ├── match_repository.py #   SQLite 仓库（比赛/赔率/球员）
+│   │   └── memory_repository.py #  Agent 记忆（对话历史/偏好）
 │   ├── predict/                # 比赛预测
 │   │   ├── base.py             #   Predictor 预测接口
 │   │   └── poisson.py          #   PoissonPredictor 泊松 Dixon-Coles
@@ -54,7 +56,9 @@ football-predict/
 │       └── app.py              #   Streamlit 前端（4 个 Tab）
 ├── scripts/
 │   ├── crawl_500.py            # 采集比赛数据（按期号）
-│   └── crawl_players.py        # 采集球员名单
+│   ├── crawl_players.py        # 采集球员名单
+│   ├── crawl_odds_detail.py    # 采集亚盘/大小球盘口
+│   └── backtest.py             # 预测准确率回测
 ├── data/                       # 数据目录（运行时生成 football.db）
 ├── docs/                       # 文档
 ├── tests/
@@ -129,4 +133,5 @@ curl -X POST http://127.0.0.1:8000/api/agent \
 | [docs/data-format.md](docs/data-format.md) | 数据格式约定：比赛记录列名、接入流程 |
 | [docs/architecture.md](docs/architecture.md) | 架构设计：分层、模块与文件对照 |
 | [docs/api.md](docs/api.md) | API 文档：全部端点请求/响应示例 |
+| [docs/evaluation.md](docs/evaluation.md) | 预测评估：回测方法与结果（准确率/对数损失） |
 | [CHANGELOG.md](CHANGELOG.md) | 变更记录：版本演进与实现记录 |

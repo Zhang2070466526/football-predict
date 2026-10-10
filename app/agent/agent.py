@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterator
 
-from app.agent.llm import chat
+from app.agent.llm import chat, chat_stream
 from app.analysis.analyzer import Analyzer
 from app.core.config import get_settings
 from app.models.team_alias import resolve_team
 from app.predict.poisson import PoissonPredictor
 from app.storage.match_repository import MatchRepository
+from app.storage.memory_repository import MemoryRepository
 
 _SYSTEM_PROMPT = (
     "你是足球比赛预测助手。你可以调用工具查询球队统计、历史交锋、未来赛事、球员阵容，"
@@ -86,6 +87,21 @@ _TOOLS: list[dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": "保存一条用户偏好或需要长期记住的信息（如关注的球队、喜欢的联赛），后续对话会记住并运用",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "记忆的键，如 favorite_team"},
+                    "value": {"type": "string", "description": "记忆的值，如 皇家马德里"},
+                },
+                "required": ["key", "value"],
+            },
+        },
+    },
 ]
 
 
@@ -99,30 +115,50 @@ class PredictAgent:
     def __init__(self) -> None:
         s = get_settings()
         self._repo = MatchRepository(s.db_path)
+        self._memory = MemoryRepository(s.db_path)
         self._predictor = PoissonPredictor()
         self._analyzer = Analyzer()
 
-    def ask(self, question: str, history: list[dict] | None = None) -> dict[str, Any]:
-        """回答用户的预测问题（支持多轮追问）。
+    def ask(
+        self,
+        question: str,
+        history: list[dict] | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """回答用户的预测问题（支持多轮追问 + 长期记忆）。
 
         参数：
         - question: 自然语言问题
         - history: 历史对话 [{"role": "user"/"assistant", "content": "..."}]
+        - session_id: 会话标识，用于对话持久化
 
         返回：{"answer": 文本回答}
         """
-        messages: list[dict] = [{"role": "system", "content": _SYSTEM_PROMPT}]
+        # 加载用户偏好，拼进系统提示词
+        system = _SYSTEM_PROMPT
+        prefs = self._memory.load_memory()
+        if prefs:
+            pref_lines = "\n".join(f"- {k}: {v}" for k, v in prefs.items())
+            system += f"\n\n【用户偏好（记住并在预测/分析时运用）】\n{pref_lines}"
+
+        messages: list[dict] = [{"role": "system", "content": system}]
         for h in history or []:
             role, content = h.get("role"), h.get("content", "")
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": question})
+
+        # 持久化用户问题
+        self._memory.save_message(session_id, "user", question)
+
         for _ in range(_MAX_ITER):
             resp = chat(messages, tools=_TOOLS, temperature=0.3)
             msg = resp["choices"][0]["message"]
             tool_calls = msg.get("tool_calls")
             if not tool_calls:
-                return {"answer": msg.get("content", "")}
+                answer = msg.get("content", "")
+                self._memory.save_message(session_id, "assistant", answer)
+                return {"answer": answer}
             # 记录 assistant 消息，执行工具，回填结果
             messages.append(msg)
             for tc in tool_calls:
@@ -139,6 +175,74 @@ class PredictAgent:
                 })
         return {"answer": "分析超时，请简化问题后重试"}
 
+    def ask_stream(
+        self,
+        question: str,
+        history: list[dict] | None = None,
+        session_id: str = "default",
+    ) -> Iterator[dict]:
+        """流式回答用户问题，逐个 yield {"type": "content"/"tool", ...}。
+
+        参数同 ask；content 为答案文本增量，tool 为执行工具时的进度提示。
+        """
+        # 加载用户偏好，拼进系统提示词
+        system = _SYSTEM_PROMPT
+        prefs = self._memory.load_memory()
+        if prefs:
+            pref_lines = "\n".join(f"- {k}: {v}" for k, v in prefs.items())
+            system += f"\n\n【用户偏好（记住并在预测/分析时运用）】\n{pref_lines}"
+
+        messages: list[dict] = [{"role": "system", "content": system}]
+        for h in history or []:
+            role, content = h.get("role"), h.get("content", "")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": question})
+        self._memory.save_message(session_id, "user", question)
+
+        for _ in range(_MAX_ITER):
+            # 流式调用，累积 content 与 tool_calls
+            content_parts: list[str] = []
+            tool_calls_by_idx: dict[int, dict] = {}
+            for delta in chat_stream(messages, tools=_TOOLS):
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                    yield {"type": "content", "text": delta["content"]}
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    if idx not in tool_calls_by_idx:
+                        tool_calls_by_idx[idx] = {
+                            "id": tc.get("id"), "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        }
+                    fn = tc.get("function", {})
+                    if fn.get("name"):
+                        tool_calls_by_idx[idx]["function"]["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        tool_calls_by_idx[idx]["function"]["arguments"] += fn["arguments"]
+
+            tool_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+            if not tool_calls:
+                answer = "".join(content_parts)
+                self._memory.save_message(session_id, "assistant", answer)
+                return
+            # 执行工具，回填结果
+            messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+            for tc in tool_calls:
+                name = tc["function"]["name"]
+                try:
+                    args = json.loads(tc["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                result = self._call_tool(name, args)
+                yield {"type": "tool", "name": name}
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": json.dumps(result, ensure_ascii=False, default=str),
+                })
+        yield {"type": "content", "text": "\n\n分析超时，请简化问题后重试"}
+
     # ── 工具分发 ──
 
     def _call_tool(self, name: str, args: dict) -> Any:
@@ -153,9 +257,14 @@ class PredictAgent:
         if name == "get_head_to_head":
             return self._head_to_head(args.get("home_team", ""), args.get("away_team", ""))
         if name == "predict_match":
-            return self._predict(args.get("home_team", ""), args.get("away_team", ""), args.get("handicap"), args.get("odds"))
+            return self._predict(
+                args.get("home_team", ""), args.get("away_team", ""),
+                args.get("handicap"), args.get("odds"), args.get("over_under"),
+            )
         if name == "get_team_players":
             return self._players(args.get("team", ""))
+        if name == "save_memory":
+            return self._save_memory(args.get("key", ""), args.get("value", ""))
         return {"error": f"未知工具 {name}"}
 
     # ── 工具实现 ──
@@ -176,7 +285,7 @@ class PredictAgent:
         odds = self._repo.load_odds()
         if not odds.empty:
             up = up.merge(odds, on="match_id", how="left")
-        cols = ["date", "league", "home_team", "away_team", "home_win", "draw", "away_win"]
+        cols = ["date", "league", "home_team", "away_team", "home_win", "draw", "away_win", "asian_handicap", "over_under"]
         return up[[c for c in cols if c in up.columns]].to_dict(orient="records")
 
     def _team_stats(self, team: str) -> dict:
@@ -192,9 +301,42 @@ class PredictAgent:
         ]
         return h2h[["date", "home_team", "away_team", "home_goals", "away_goals"]].to_dict(orient="records")
 
-    def _predict(self, home: str, away: str, handicap: float | None = None, odds: list | None = None) -> dict:
-        """泊松模型预测（可带让球数、赔率融合）。"""
-        return self._predictor.predict(home, away, self._finished(), handicap=handicap, odds=odds)
+    def _predict(
+        self,
+        home: str,
+        away: str,
+        handicap: float | None = None,
+        odds: list | None = None,
+        over_under: float | None = None,
+    ) -> dict:
+        """泊松模型预测。未显式指定让球/赔率/大小球时，自动查未来赛事的实际盘口。"""
+        detail = self._find_upcoming_odds(home, away)
+        if odds is None and detail and all(self._valid(detail.get(k)) for k in ("home_win", "draw", "away_win")):
+            odds = [float(detail["home_win"]), float(detail["draw"]), float(detail["away_win"])]
+        if handicap is None and detail and self._valid(detail.get("asian_handicap")):
+            handicap = float(detail["asian_handicap"])
+        if over_under is None and detail and self._valid(detail.get("over_under")):
+            over_under = float(detail["over_under"])
+        return self._predictor.predict(
+            home, away, self._finished(), handicap=handicap, odds=odds, over_under=over_under
+        )
+
+    def _find_upcoming_odds(self, home: str, away: str) -> dict | None:
+        """查找两队未来赛事的赔率详情（欧赔+亚盘+大小球），无则返回 None。"""
+        m = self._repo.load_matches()
+        if m.empty or "status" not in m.columns:
+            return None
+        up = m[m["status"] == "未开赛"]
+        match = up[(up["home_team"] == home) & (up["away_team"] == away)]
+        if match.empty:
+            return None
+        o = self._repo.load_odds(match_id=match.iloc[0]["match_id"])
+        return o.iloc[0].to_dict() if not o.empty else None
+
+    @staticmethod
+    def _valid(v) -> bool:
+        """判断值是否有效（非 None 且非 NaN）。"""
+        return v is not None and v == v
 
     def _players(self, team: str) -> list[dict]:
         """某球队球员阵容（含出场/进球/助攻）。"""
@@ -203,3 +345,19 @@ class PredictAgent:
             return []
         cols = ["name", "position", "number", "appearances", "goals", "assists"]
         return df[[c for c in cols if c in df.columns]].to_dict(orient="records")
+
+    def _save_memory(self, key: str, value: str) -> dict:
+        """保存一条长期记忆（用户偏好/关注球队）。"""
+        if key:
+            self._memory.save_memory(key, value)
+        return {"saved": bool(key), "key": key, "value": value}
+
+    # ── 历史加载 / 清空 ──
+
+    def load_history(self, session_id: str = "default") -> list[dict]:
+        """加载某个会话的历史对话（供前端恢复）。"""
+        return self._memory.load_conversations(session_id)
+
+    def clear_history(self, session_id: str = "default") -> None:
+        """清空某个会话的对话记录。"""
+        self._memory.clear_conversations(session_id)

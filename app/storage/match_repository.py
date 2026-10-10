@@ -215,6 +215,31 @@ class MatchRepository:
         with self._conn() as conn:
             return pd.read_sql_query(sql, conn, params=params)
 
+    def update_odds_detail(
+        self,
+        match_id: str,
+        asian_handicap: float | None,
+        over_under: float | None,
+    ) -> None:
+        """更新一场比赛的亚盘/大小球盘口（有则更新、无则插入）。
+
+        参数：
+        - match_id: 赛事 ID
+        - asian_handicap: 让球数（如 0.5=半球）
+        - over_under: 大小球盘口（如 2.5）
+        """
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO odds (match_id, home_win, draw, away_win, over_under, asian_handicap)
+                VALUES (?, NULL, NULL, NULL, ?, ?)
+                ON CONFLICT(match_id) DO UPDATE SET
+                    over_under = excluded.over_under,
+                    asian_handicap = excluded.asian_handicap
+                """,
+                (match_id, over_under, asian_handicap),
+            )
+
     def count(self) -> int:
         """返回已入库的比赛条数。"""
         with self._conn() as conn:
